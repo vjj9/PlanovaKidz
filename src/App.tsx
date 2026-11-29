@@ -315,7 +315,12 @@ export default function App() {
   const [showAiConsentModal, setShowAiConsentModal] = useState(false);
   const [showCalendarSyncModal, setShowCalendarSyncModal] = useState(false);
   const [showAdvancedServerConfig, setShowAdvancedServerConfig] = useState(false);
-  const [customServerInput, setCustomServerInput] = useState(() => CalendarService.getCustomHost());
+  const [customServerInput, setCustomServerInput] = useState(
+    () => CalendarService.getCustomHost() || CalendarService.getEnvWorkerUrl()
+  );
+  const [workerConnectStatus, setWorkerConnectStatus] = useState<'idle' | 'testing' | 'connected' | 'error'>('idle');
+  const [workerConnectMessage, setWorkerConnectMessage] = useState<string | null>(null);
+  const [webcalCopied, setWebcalCopied] = useState(false);
   const [classConflictModal, setClassConflictModal] = useState<{
     conflict: {
       classTime: string;
@@ -672,6 +677,10 @@ export default function App() {
   }, [userName, fixedClasses, practiceGoals, chores, settings, plan, planSettings, planActivitiesHash]);
 
   const handleManualCalendarSync = async () => {
+    if (!CalendarService.isPublicServerConfigured()) {
+      setShowCalendarSyncModal(true);
+      return;
+    }
     setCalendarSyncStatus('syncing');
     const res = await CalendarService.syncPlan(plan, userName, settings);
     if (res.success) {
@@ -683,20 +692,86 @@ export default function App() {
     }
   };
 
+  const handleSaveAndConnectWorker = async () => {
+    setWorkerConnectMessage(null);
+    const trimmed = customServerInput.trim();
+    if (!trimmed) {
+      CalendarService.setCustomHost('');
+      setWorkerConnectStatus('idle');
+      setWorkerConnectMessage('Worker URL cleared.');
+      return;
+    }
+
+    const validation = CalendarService.setCustomHost(trimmed);
+    if (!validation.valid || !validation.normalized) {
+      setWorkerConnectStatus('error');
+      setWorkerConnectMessage(validation.error || 'Invalid Worker URL.');
+      return;
+    }
+
+    setCustomServerInput(validation.normalized);
+    setWorkerConnectStatus('testing');
+    setWorkerConnectMessage('Checking Cloudflare Worker connection...');
+
+    const health = await CalendarService.testConnection(validation.normalized);
+    if (!health.ok) {
+      setWorkerConnectStatus('error');
+      setWorkerConnectMessage(health.error || 'Could not reach Worker URL.');
+      return;
+    }
+
+    const syncRes = await CalendarService.syncPlan(plan, userName, settings);
+    if (!syncRes.success) {
+      setWorkerConnectStatus('error');
+      setWorkerConnectMessage(syncRes.error || 'Worker reachable, but initial sync failed.');
+      return;
+    }
+
+    setWorkerConnectStatus('connected');
+    setWorkerConnectMessage('Connected & synced! You can now subscribe once in Apple Calendar.');
+    setShowAdvancedServerConfig(false);
+    setCalendarSyncStatus('synced');
+    setTimeout(() => setCalendarSyncStatus('idle'), 3000);
+  };
+
   const handleCopyCalendarLink = async () => {
     const urls = CalendarService.getCalendarUrls();
+    if (!urls.parentPageUrl) return;
     try {
       await navigator.clipboard.writeText(urls.parentPageUrl);
       setLinkCopied(true);
       setTimeout(() => setLinkCopied(false), 2500);
-    } catch (e) {
-      alert(`Calendar Link: ${urls.parentPageUrl}`);
+    } catch {
+      setWorkerConnectMessage(`Share link: ${urls.parentPageUrl}`);
+    }
+  };
+
+  const handleCopyWebcalLink = async () => {
+    const urls = CalendarService.getCalendarUrls();
+    if (!urls.webcalUrl) return;
+    try {
+      await navigator.clipboard.writeText(urls.webcalUrl);
+      setWebcalCopied(true);
+      setTimeout(() => setWebcalCopied(false), 2500);
+    } catch {
+      setWorkerConnectMessage(`Apple Calendar URL: ${urls.webcalUrl}`);
     }
   };
 
   const handleShareCalendar = async () => {
+    if (!CalendarService.isPublicServerConfigured()) {
+      setShowCalendarSyncModal(true);
+      return;
+    }
     await CalendarService.shareLink(userName);
   };
+
+  // Auto-sync latest 7-day plan to Cloudflare when opening Parent Calendar Sync modal
+  useEffect(() => {
+    if (showCalendarSyncModal && plan && CalendarService.isPublicServerConfigured()) {
+      handleManualCalendarSync();
+    }
+  }, [showCalendarSyncModal]);
 
   // Stop the story if the user navigates away or starts planning
   useEffect(() => {
@@ -1834,7 +1909,7 @@ export default function App() {
 
   const renderCalendarSyncModal = () => {
     const urls = CalendarService.getCalendarUrls();
-    const isPublicServer = CalendarService.isPublicServerConfigured();
+    const isLiveConnected = CalendarService.isPublicServerConfigured() && Boolean(urls.webcalUrl);
 
     return (
       <AnimatePresence>
@@ -1861,127 +1936,181 @@ export default function App() {
                 <div className="w-12 h-12 bg-white/20 rounded-2xl flex items-center justify-center mx-auto backdrop-blur-sm shadow-inner mb-2 text-2xl">
                   📅
                 </div>
-                <h3 className="text-lg font-black tracking-tight">Parent Calendar Sync</h3>
-                <p className="text-indigo-100 text-xs font-medium mt-1">Get activity alerts on Mom & Dad's phone</p>
+                <h3 className="text-lg font-black tracking-tight">Live Parent Calendar Sync</h3>
+                <p className="text-indigo-100 text-xs font-medium mt-1">Subscribe once — auto-updates forever</p>
               </div>
 
               <div className="p-6 space-y-4 max-h-[75vh] overflow-y-auto text-left">
-                {/* Apple Calendar Section */}
-                <div className="space-y-2">
-                  <div className="flex items-center gap-1.5 text-xs font-black text-slate-800 uppercase tracking-wider">
-                    <span></span> Apple Calendar (iPhone & Mac)
-                  </div>
-                  <button
-                    onClick={() => CalendarService.openOrShareICS(plan, userName)}
-                    className="w-full flex items-center justify-center gap-2 bg-slate-900 hover:bg-slate-800 active:scale-95 text-white font-black text-xs uppercase tracking-wider py-3.5 rounded-2xl shadow-md transition-all text-center cursor-pointer"
-                  >
-                    <span></span> Add All Events to Apple Calendar
-                  </button>
-                  <p className="text-[11px] text-slate-400 font-medium px-1">
-                    Opens native Apple Calendar on iOS with one-tap "Add All Events".
-                  </p>
-                </div>
-
-                {/* Google Calendar Section */}
-                <div className="space-y-2 pt-2 border-t border-slate-100">
-                  <div className="flex items-center gap-1.5 text-xs font-black text-slate-800 uppercase tracking-wider">
-                    <span>🗓️</span> Google Calendar
-                  </div>
-                  <button
-                    onClick={() => CalendarService.openGoogleCalendarImport(plan, userName)}
-                    className="w-full flex items-center justify-center gap-2 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 active:scale-95 text-white font-black text-xs uppercase tracking-wider py-3.5 rounded-2xl shadow-md shadow-blue-100 transition-all text-center cursor-pointer"
-                  >
-                    <span>📥</span> Import into Google Calendar
-                  </button>
-                  <div className="bg-blue-50/70 border border-blue-100 rounded-xl p-2.5 text-[11px] text-blue-900 space-y-1 font-medium">
-                    <p className="font-bold">⚡ Quick 2-Step Import:</p>
-                    <p>1. Clicking above downloads your schedule file.</p>
-                    <p>2. Select the file on the Google Calendar page and click <b>Import</b>.</p>
-                  </div>
-                </div>
-
-                {/* Share / Copy Options */}
-                <div className="space-y-2 pt-2 border-t border-slate-100">
-                  <button
-                    onClick={() => CalendarService.openOrShareICS(plan, userName)}
-                    className="w-full flex items-center justify-center gap-2 bg-violet-50 hover:bg-violet-100 active:scale-95 text-violet-700 font-bold text-xs uppercase tracking-wider py-2.5 rounded-2xl border border-violet-100 transition-all cursor-pointer"
-                  >
-                    <Share2 className="w-4 h-4" /> Share Schedule to Mom or Dad
-                  </button>
-
-                  <button
-                    onClick={() => CalendarService.downloadOrOpenClientICS(plan, userName)}
-                    className="w-full flex items-center justify-center gap-1.5 text-slate-500 hover:text-slate-700 font-bold text-[11px] uppercase tracking-wider py-1.5 transition-colors text-center cursor-pointer"
-                  >
-                    <ExternalLink className="w-3.5 h-3.5" /> Download .ics File Directly
-                  </button>
-                </div>
-
-                {/* Advanced: Live Auto-Sync Cloud Feed */}
-                <div className="pt-2 border-t border-slate-100">
-                  <button
-                    onClick={() => setShowAdvancedServerConfig(!showAdvancedServerConfig)}
-                    className="w-full flex items-center justify-between text-[11px] font-bold text-slate-400 hover:text-slate-600 py-1 cursor-pointer"
-                  >
-                    <span>📡 Live Auto-Updating Feed (Server Setup)</span>
-                    <span className="text-xs">{showAdvancedServerConfig ? '▲' : '▼'}</span>
-                  </button>
-
-                  {showAdvancedServerConfig && (
-                    <div className="mt-2 p-3 bg-slate-50 rounded-2xl border border-slate-200/80 space-y-2.5 text-xs">
-                      <p className="text-[11px] text-slate-500 leading-relaxed font-medium">
-                        Background calendar subscriptions require a publicly accessible cloud server so Apple and Google can crawl your schedule URL.
-                      </p>
-
-                      <div className="space-y-1">
-                        <label className="text-[10px] font-bold text-slate-400 uppercase">Public Backend URL</label>
-                        <div className="flex gap-1.5">
-                          <input 
-                            type="text" 
-                            placeholder="https://my-planova.onrender.com"
-                            value={customServerInput}
-                            onChange={(e) => setCustomServerInput(e.target.value)}
-                            className="flex-1 bg-white border border-slate-200 rounded-xl px-2.5 py-1.5 text-xs font-mono text-slate-700 outline-none focus:border-indigo-500"
-                          />
-                          <button
-                            onClick={() => {
-                              CalendarService.setCustomHost(customServerInput);
-                              alert(customServerInput ? 'Custom server URL saved!' : 'Reset to default URL');
-                            }}
-                            className="bg-indigo-600 text-white font-bold px-3 py-1.5 rounded-xl text-xs active:scale-95 cursor-pointer"
-                          >
-                            Save
-                          </button>
-                        </div>
+                {isLiveConnected ? (
+                  <>
+                    <div className="bg-emerald-50 border border-emerald-200/80 rounded-2xl p-3.5 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-emerald-900 font-bold text-xs flex items-center gap-1.5">
+                          <Check className="w-4 h-4 text-emerald-600 shrink-0" />
+                          Live Cloudflare Feed Ready
+                        </span>
+                        <button
+                          onClick={handleManualCalendarSync}
+                          disabled={calendarSyncStatus === 'syncing'}
+                          className="text-[11px] font-black text-emerald-700 hover:text-emerald-900 flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                        >
+                          {calendarSyncStatus === 'syncing' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+                          {calendarSyncStatus === 'synced' ? 'Synced!' : calendarSyncStatus === 'error' ? 'Retry' : 'Sync Now'}
+                        </button>
                       </div>
+                      <p className="text-[11px] text-emerald-800 leading-relaxed font-medium">
+                        Subscribe once in Apple Calendar. Whenever the 7-day plan changes in Planova Kidz, Mom &amp; Dad&apos;s iPhone updates automatically in the background.
+                      </p>
+                    </div>
 
-                      {isPublicServer ? (
-                        <div className="space-y-1.5 pt-1">
-                          <a
-                            href={urls.webcalUrl}
-                            className="block text-center bg-indigo-50 text-indigo-700 border border-indigo-200 font-bold py-2 rounded-xl text-xs hover:bg-indigo-100"
-                          >
-                            Subscribe via Webcal URL
-                          </a>
-                          <div className="flex items-center justify-between text-[10px] text-slate-400">
-                            <span>Cloud Sync Status</span>
-                            <button
-                              onClick={handleManualCalendarSync}
-                              disabled={calendarSyncStatus === 'syncing'}
-                              className="text-indigo-600 font-bold hover:underline"
-                            >
-                              {calendarSyncStatus === 'syncing' ? 'Syncing...' : 'Push to Cloud'}
-                            </button>
+                    <div className="space-y-2.5">
+                      {/* Primary: Subscribe Once in Apple Calendar */}
+                      <a
+                        href={urls.webcalUrl}
+                        className="w-full flex items-center justify-center gap-2 bg-slate-900 hover:bg-slate-800 active:scale-95 text-white font-black text-xs uppercase tracking-wider py-3.5 rounded-2xl shadow-md transition-all text-center"
+                      >
+                        <span></span> Subscribe in Apple Calendar
+                      </a>
+
+                      {/* Share Parent Page Link (iMessage / AirDrop / WhatsApp) */}
+                      <button
+                        onClick={handleShareCalendar}
+                        className="w-full flex items-center justify-center gap-2 bg-indigo-600 hover:bg-indigo-700 active:scale-95 text-white font-black text-xs uppercase tracking-wider py-3 rounded-2xl shadow-sm transition-all cursor-pointer"
+                      >
+                        <Share2 className="w-4 h-4" /> Send Subscribe Link to Parent
+                      </button>
+
+                      {/* Google Calendar Live Subscription */}
+                      <a
+                        href={urls.googleCalUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="w-full flex items-center justify-center gap-2 bg-slate-100 hover:bg-slate-200 active:scale-95 text-slate-800 font-bold text-xs uppercase tracking-wider py-3 rounded-2xl border border-slate-200/80 transition-all text-center"
+                      >
+                        <span>🗓️</span> Subscribe in Google Calendar
+                      </a>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          onClick={handleCopyWebcalLink}
+                          className="flex items-center justify-center gap-1.5 bg-slate-50 hover:bg-slate-100 active:scale-95 text-slate-700 font-bold text-[11px] py-2.5 rounded-xl border border-slate-200 transition-all cursor-pointer"
+                        >
+                          {webcalCopied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                          {webcalCopied ? 'Copied!' : 'Copy Webcal'}
+                        </button>
+                        <button
+                          onClick={handleCopyCalendarLink}
+                          className="flex items-center justify-center gap-1.5 bg-slate-50 hover:bg-slate-100 active:scale-95 text-slate-700 font-bold text-[11px] py-2.5 rounded-xl border border-slate-200 transition-all cursor-pointer"
+                        >
+                          {linkCopied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <ExternalLink className="w-3.5 h-3.5" />}
+                          {linkCopied ? 'Copied!' : 'Copy Web Page'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Change Worker URL */}
+                    <div className="pt-2 border-t border-slate-100">
+                      <button
+                        onClick={() => setShowAdvancedServerConfig(!showAdvancedServerConfig)}
+                        className="w-full flex items-center justify-between text-[11px] font-bold text-slate-400 hover:text-slate-600 py-1 cursor-pointer"
+                      >
+                        <span>Cloudflare Worker Settings</span>
+                        <span className="text-xs">{showAdvancedServerConfig ? '▲' : '▼'}</span>
+                      </button>
+
+                      {showAdvancedServerConfig && (
+                        <div className="mt-2 p-3 bg-slate-50 rounded-2xl border border-slate-200/80 space-y-2.5 text-xs">
+                          <div className="space-y-1">
+                            <label className="text-[10px] font-bold text-slate-400 uppercase">Cloudflare Worker URL</label>
+                            <input
+                              type="url"
+                              placeholder="https://planova-kidz-calendar.name.workers.dev"
+                              value={customServerInput}
+                              onChange={(e) => setCustomServerInput(e.target.value)}
+                              className="w-full bg-white border border-slate-200 rounded-xl px-2.5 py-2 text-xs font-mono text-slate-700 outline-none focus:border-indigo-500"
+                            />
                           </div>
+                          <button
+                            onClick={handleSaveAndConnectWorker}
+                            disabled={workerConnectStatus === 'testing'}
+                            className="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 rounded-xl text-xs active:scale-95 cursor-pointer disabled:opacity-50"
+                          >
+                            {workerConnectStatus === 'testing' ? 'Testing & Syncing...' : 'Update & Sync'}
+                          </button>
+                          {workerConnectMessage && (
+                            <p className={`text-[11px] font-medium ${workerConnectStatus === 'error' ? 'text-rose-600' : 'text-emerald-700'}`}>
+                              {workerConnectMessage}
+                            </p>
+                          )}
                         </div>
-                      ) : (
-                        <p className="text-[10px] text-amber-700 bg-amber-50 p-2 rounded-xl border border-amber-200">
-                          ⚠️ No external server configured. Use the 1-click <b>Apple Calendar</b> or <b>Google Calendar</b> buttons above for direct offline import.
-                        </p>
                       )}
                     </div>
-                  )}
-                </div>
+                  </>
+                ) : (
+                  <>
+                    {/* Not yet connected: Guide user to paste their free Cloudflare Worker URL */}
+                    <div className="bg-indigo-50 border border-indigo-200/80 rounded-2xl p-4 space-y-2">
+                      <div className="flex items-center gap-2 text-indigo-900 font-bold text-xs">
+                        <BellRing className="w-4 h-4 text-indigo-600 shrink-0" />
+                        <span>Connect Your Free Cloudflare Worker</span>
+                      </div>
+                      <p className="text-[11px] text-indigo-800 leading-relaxed font-medium">
+                        Deploy the included <span className="font-mono font-bold">cloudflare-worker</span> folder once (free $0 tier) and paste your <span className="font-mono">workers.dev</span> URL below for true subscribe-once Apple Calendar auto-sync.
+                      </p>
+                    </div>
+
+                    <div className="space-y-2">
+                      <label className="text-[10px] font-black text-slate-500 uppercase tracking-wider">
+                        Cloudflare Worker URL
+                      </label>
+                      <input
+                        type="url"
+                        placeholder="https://planova-kidz-calendar.yourname.workers.dev"
+                        value={customServerInput}
+                        onChange={(e) => {
+                          setCustomServerInput(e.target.value);
+                          setWorkerConnectMessage(null);
+                        }}
+                        className="w-full bg-slate-50 border border-slate-200 rounded-2xl px-3.5 py-3 text-xs font-mono text-slate-800 outline-none focus:border-indigo-500 focus:bg-white transition-all"
+                      />
+                      <button
+                        onClick={handleSaveAndConnectWorker}
+                        disabled={workerConnectStatus === 'testing'}
+                        className="w-full flex items-center justify-center gap-2 bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 active:scale-95 text-white font-black text-xs uppercase tracking-wider py-3.5 rounded-2xl shadow-lg shadow-indigo-100 transition-all cursor-pointer disabled:opacity-50"
+                      >
+                        {workerConnectStatus === 'testing' ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <Sparkles className="w-4 h-4" />
+                        )}
+                        {workerConnectStatus === 'testing' ? 'Connecting...' : 'Connect & Enable Live Sync'}
+                      </button>
+
+                      {workerConnectMessage && (
+                        <div className={`text-[11px] font-semibold p-2.5 rounded-xl border ${
+                          workerConnectStatus === 'error'
+                            ? 'bg-rose-50 text-rose-700 border-rose-200'
+                            : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        }`}>
+                          {workerConnectMessage}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Offline fallback snapshot */}
+                    <div className="pt-3 border-t border-slate-100 space-y-1.5">
+                      <p className="text-[10px] text-slate-400 font-semibold uppercase tracking-wider text-center">
+                        Or export a one-time snapshot
+                      </p>
+                      <button
+                        onClick={() => CalendarService.openOrShareICS(plan, userName)}
+                        className="w-full flex items-center justify-center gap-1.5 bg-slate-50 hover:bg-slate-100 text-slate-600 font-bold text-[11px] uppercase tracking-wider py-2.5 rounded-xl border border-slate-200 transition-colors cursor-pointer"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" /> Export One-Time .ics File
+                      </button>
+                    </div>
+                  </>
+                )}
               </div>
             </motion.div>
           </motion.div>

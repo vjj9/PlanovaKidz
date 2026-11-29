@@ -1,11 +1,30 @@
 import { WeeklyPlan, UserSettings } from '../types';
 
-export const CLOUD_CALENDAR_URL = 
-  (import.meta as any).env?.VITE_APP_URL || 
-  (import.meta as any).env?.VITE_API_URL || 
-  'https://ais-pre-g2mo3svs2kcjms4gxutz36-438492654659.us-east1.run.app';
+export const DEFAULT_CALENDAR_WORKER_URL =
+  'https://planova-kidz-calendar.planovakidz.workers.dev';
+
+export const ENV_CALENDAR_WORKER_URL: string =
+  (import.meta as any).env?.VITE_CALENDAR_WORKER_URL ||
+  (import.meta as any).env?.VITE_APP_URL ||
+  (import.meta as any).env?.VITE_API_URL ||
+  DEFAULT_CALENDAR_WORKER_URL;
 
 const DAYS_OF_WEEK = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+function randomHex(byteLength: number): string {
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    const bytes = new Uint8Array(byteLength);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes)
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  let fallback = '';
+  for (let i = 0; i < byteLength * 2; i++) {
+    fallback += Math.floor(Math.random() * 16).toString(16);
+  }
+  return fallback;
+}
 
 function parseTime12or24(timeStr: string): { hours: number; minutes: number } {
   if (!timeStr) return { hours: 9, minutes: 0 };
@@ -47,19 +66,64 @@ function formatICalDate(d: Date): string {
   return `${year}${month}${day}T${hours}${minutes}${seconds}`;
 }
 
+function escapeICalText(value: string, maxLen = 200): string {
+  return String(value ?? '')
+    .replace(/\r\n|\r|\n/g, ' ')
+    .replace(/\\/g, '\\\\')
+    .replace(/;/g, '\\;')
+    .replace(/,/g, '\\,')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function validateServerUrl(raw: string): { valid: boolean; normalized?: string; error?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { valid: true, normalized: '' };
+  }
+
+  const withProtocol = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+
+  try {
+    const parsed = new URL(withProtocol);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return { valid: false, error: 'URL must start with https://' };
+    }
+    const isLocal = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+    if (parsed.protocol === 'http:' && !isLocal) {
+      return { valid: false, error: 'Please use an https:// URL for your Cloudflare Worker' };
+    }
+    if (!parsed.hostname || !parsed.hostname.includes('.') && !isLocal) {
+      return { valid: false, error: 'Please enter a valid Worker URL (e.g. https://planova-kidz-calendar.yourname.workers.dev)' };
+    }
+    return { valid: true, normalized: `${parsed.protocol}//${parsed.host}` };
+  } catch {
+    return { valid: false, error: 'Please enter a valid URL (e.g. https://planova-kidz-calendar.yourname.workers.dev)' };
+  }
+}
+
 export class CalendarService {
   private static FEED_ID_KEY = 'kids_calendar_feed_id';
+  private static WRITE_TOKEN_KEY = 'kids_calendar_write_token';
   private static LAST_SYNC_KEY = 'kids_calendar_last_sync';
   private static CUSTOM_HOST_KEY = 'kids_calendar_custom_host';
 
   public static getFeedId(): string {
     let feedId = localStorage.getItem(this.FEED_ID_KEY);
-    if (!feedId) {
-      const randomStr = Math.random().toString(36).substring(2, 8);
-      feedId = `family_${randomStr}`;
+    if (!feedId || !/^[a-zA-Z0-9_-]{6,64}$/.test(feedId)) {
+      feedId = `fam_${randomHex(10)}`;
       localStorage.setItem(this.FEED_ID_KEY, feedId);
     }
     return feedId;
+  }
+
+  public static getWriteToken(): string {
+    let token = localStorage.getItem(this.WRITE_TOKEN_KEY);
+    if (!token || token.length < 16) {
+      token = randomHex(20);
+      localStorage.setItem(this.WRITE_TOKEN_KEY, token);
+    }
+    return token;
   }
 
   public static getLastSyncTime(): string | null {
@@ -70,69 +134,116 @@ export class CalendarService {
     return localStorage.getItem(this.CUSTOM_HOST_KEY) || '';
   }
 
-  public static setCustomHost(host: string): void {
-    if (!host || !host.trim()) {
-      localStorage.removeItem(this.CUSTOM_HOST_KEY);
-    } else {
-      localStorage.setItem(this.CUSTOM_HOST_KEY, host.trim());
+  public static getEnvWorkerUrl(): string {
+    if (!ENV_CALENDAR_WORKER_URL) return '';
+    const check = validateServerUrl(ENV_CALENDAR_WORKER_URL);
+    return check.valid && check.normalized ? check.normalized : '';
+  }
+
+  public static setCustomHost(host: string): { valid: boolean; normalized?: string; error?: string } {
+    const check = validateServerUrl(host);
+    if (!check.valid) {
+      return check;
     }
+    if (!check.normalized) {
+      localStorage.removeItem(this.CUSTOM_HOST_KEY);
+      return { valid: true, normalized: '' };
+    }
+    localStorage.setItem(this.CUSTOM_HOST_KEY, check.normalized);
+    return { valid: true, normalized: check.normalized };
   }
 
   public static isPublicServerConfigured(): boolean {
-    const customHost = localStorage.getItem(this.CUSTOM_HOST_KEY);
-    if (customHost && customHost.trim().startsWith('http')) {
+    const customHost = this.getCustomHost();
+    if (customHost) {
+      const check = validateServerUrl(customHost);
+      if (check.valid && check.normalized && !check.normalized.includes('localhost')) {
+        return true;
+      }
+    }
+
+    const envUrl = this.getEnvWorkerUrl();
+    if (envUrl && !envUrl.includes('localhost') && !envUrl.includes('ais-pre-')) {
       return true;
     }
+
+    if (typeof window === 'undefined') return false;
     const host = window.location.host;
-    const isLocalOrCapacitor = 
-      !host || 
-      host.includes('localhost') || 
-      host.includes('127.0.0.1') || 
-      window.location.protocol === 'capacitor:' || 
+    const isLocalOrPreview =
+      !host ||
+      host.includes('localhost') ||
+      host.includes('127.0.0.1') ||
+      host.includes('.run.app') ||
+      window.location.protocol === 'capacitor:' ||
       window.location.protocol === 'ionic:';
-    
-    // If not running locally and not on an internal preview URL, it's public
-    return !isLocalOrCapacitor && !host.includes('.run.app');
+
+    return !isLocalOrPreview;
   }
 
   public static getBaseUrl(): string {
-    const customHost = localStorage.getItem(this.CUSTOM_HOST_KEY);
-    if (customHost && customHost.trim()) {
-      return customHost.trim().replace(/\/$/, '');
+    const customHost = this.getCustomHost();
+    if (customHost) {
+      const check = validateServerUrl(customHost);
+      if (check.valid && check.normalized) {
+        return check.normalized;
+      }
     }
 
-    const host = window.location.host;
-    const protocol = window.location.protocol;
-    const isLocalOrCapacitor = 
-      !host || 
-      host.includes('localhost') || 
-      host.includes('127.0.0.1') || 
-      protocol === 'capacitor:' || 
-      protocol === 'ionic:';
-
-    if (isLocalOrCapacitor) {
-      return CLOUD_CALENDAR_URL.replace(/\/$/, '');
+    const envUrl = this.getEnvWorkerUrl();
+    if (envUrl) {
+      return envUrl;
     }
 
-    return `${protocol}//${host}`;
+    if (typeof window !== 'undefined') {
+      const host = window.location.host;
+      const protocol = window.location.protocol;
+      const isLocalOrCapacitor =
+        !host ||
+        host.includes('localhost') ||
+        host.includes('127.0.0.1') ||
+        protocol === 'capacitor:' ||
+        protocol === 'ionic:';
+
+      if (!isLocalOrCapacitor && !host.includes('.run.app')) {
+        return `${protocol}//${host}`;
+      }
+    }
+
+    return '';
   }
 
   public static getCalendarUrls(feedId?: string) {
     const id = feedId || this.getFeedId();
     const baseUrl = this.getBaseUrl();
-    
-    // Parse the host and protocol from the resolved baseUrl
-    let host = 'ais-pre-g2mo3svs2kcjms4gxutz36-438492654659.us-east1.run.app';
-    let protocol = 'https:';
 
+    if (!baseUrl) {
+      return {
+        id,
+        baseUrl: '',
+        httpFeedUrl: '',
+        webcalUrl: '',
+        googleCalUrl: '',
+        parentPageUrl: ''
+      };
+    }
+
+    let host = '';
+    let protocol = 'https:';
     try {
       const parsed = new URL(baseUrl);
       host = parsed.host;
       protocol = parsed.protocol;
     } catch {
-      // Fallback if URL parsing fails
+      return {
+        id,
+        baseUrl: '',
+        httpFeedUrl: '',
+        webcalUrl: '',
+        googleCalUrl: '',
+        parentPageUrl: ''
+      };
     }
-    
+
     const httpFeedUrl = `${protocol}//${host}/api/calendar/${id}.ics`;
     const webcalUrl = `webcal://${host}/api/calendar/${id}.ics`;
     const googleCalUrl = `https://calendar.google.com/calendar/r?cid=${encodeURIComponent(httpFeedUrl)}`;
@@ -148,32 +259,77 @@ export class CalendarService {
     };
   }
 
+  public static async testConnection(urlToTest?: string): Promise<{ ok: boolean; error?: string }> {
+    const raw = urlToTest ?? this.getBaseUrl();
+    const check = validateServerUrl(raw);
+    if (!check.valid || !check.normalized) {
+      return { ok: false, error: check.error || 'Please enter your Cloudflare Worker URL' };
+    }
+
+    try {
+      const response = await fetch(`${check.normalized}/api/health`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      });
+      if (!response.ok) {
+        return { ok: false, error: `Worker returned status ${response.status}` };
+      }
+      const data = await response.json();
+      if (data?.status === 'ok' && data?.kvBound === false) {
+        return { ok: false, error: 'Worker is online, but KV namespace CALENDARS is not bound yet in wrangler.toml' };
+      }
+      return { ok: true };
+    } catch (err: any) {
+      return { ok: false, error: 'Could not reach Worker URL. Make sure you ran `npm run deploy`.' };
+    }
+  }
+
   public static async syncPlan(
-    plan: WeeklyPlan | null, 
-    kidName: string, 
+    plan: WeeklyPlan | null,
+    kidName: string,
     settings?: UserSettings
-  ): Promise<{ success: boolean; error?: string }> {
+  ): Promise<{ success: boolean; notConfigured?: boolean; error?: string }> {
+    const baseUrl = this.getBaseUrl();
+    if (!baseUrl) {
+      return { success: false, notConfigured: true, error: 'Cloudflare Worker URL not configured yet' };
+    }
+
     try {
       const feedId = this.getFeedId();
+      const writeToken = this.getWriteToken();
       const timezoneOffset = new Date().getTimezoneOffset();
-      const baseUrl = this.getBaseUrl();
+      let timeZone: string | undefined;
+      try {
+        timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      } catch {
+        timeZone = undefined;
+      }
 
       const response = await fetch(`${baseUrl}/api/calendar/sync`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          'Authorization': `Bearer ${writeToken}`,
         },
         body: JSON.stringify({
           feedId,
           kidName: kidName || 'Planova Kid',
           plan: plan || { days: [] },
           settings,
-          timezoneOffset
+          timezoneOffset,
+          timeZone,
         }),
       });
 
       if (!response.ok) {
-        throw new Error(`Sync failed with status: ${response.status}`);
+        let message = `Sync failed with status: ${response.status}`;
+        try {
+          const errJson = await response.json();
+          if (errJson?.error) message = errJson.error;
+        } catch {
+          // ignore non-json error body
+        }
+        throw new Error(message);
       }
 
       localStorage.setItem(this.LAST_SYNC_KEY, new Date().toISOString());
@@ -185,7 +341,7 @@ export class CalendarService {
   }
 
   public static generateClientICS(plan: WeeklyPlan | null, kidName: string): string {
-    const name = kidName?.trim() || "Planova Kid";
+    const name = escapeICalText(kidName?.trim() || "Planova Kid", 60);
     const calName = `Planova: ${name}'s Schedule`;
     const lines: string[] = [];
 
@@ -196,8 +352,8 @@ export class CalendarService {
     lines.push("METHOD:PUBLISH");
     lines.push(`X-WR-CALNAME:${calName}`);
     lines.push("X-WR-CALDESC:Live 7-day activities and start reminders from Planova Kidz");
-    lines.push("X-PUBLISHED-TTL:PT1H");
-    lines.push("REFRESH-INTERVAL;VALUE=DURATION:PT1H");
+    lines.push("X-PUBLISHED-TTL:PT15M");
+    lines.push("REFRESH-INTERVAL;VALUE=DURATION:PT15M");
 
     const now = new Date();
     const nowStamp = formatICalDate(now) + "Z";
@@ -219,8 +375,8 @@ export class CalendarService {
       }
 
       matchingDayPlan.slots.forEach((slot: any, slotIdx: number) => {
-        const activityName = slot.activity || "Scheduled Activity";
-        const isFreeTime = slot.type === "FreeTime" || activityName.toLowerCase().includes("free time");
+        const rawActivity = slot.activity || "Scheduled Activity";
+        const isFreeTime = slot.type === "FreeTime" || rawActivity.toLowerCase().includes("free time");
         if (isFreeTime) return;
 
         const timeStr = slot.time || "09:00 AM";
@@ -233,11 +389,12 @@ export class CalendarService {
         const endDate = new Date(startDate.getTime() + durationMins * 60 * 1000);
         const startICal = formatICalDate(startDate);
         const endICal = formatICalDate(endDate);
-        const uid = `client-${dayName}-${slotIdx}-${startDate.getFullYear()}${(startDate.getMonth()+1).toString().padStart(2,'0')}${startDate.getDate().toString().padStart(2,'0')}@planovakidz.app`;
+        const uid = `client-${dayName}-${slotIdx}-${startDate.getFullYear()}${(startDate.getMonth() + 1).toString().padStart(2, '0')}${startDate.getDate().toString().padStart(2, '0')}@planovakidz.app`;
 
-        const typeLabel = slot.type ? `[${slot.type}] ` : "";
-        const summary = `${name}: ${typeLabel}${activityName}`;
-        const description = `Planova Kidz Activity\\nActivity: ${activityName}\\nDuration: ${slot.duration}\\nStart Time: ${timeStr}\\nAssigned to: ${name}`;
+        const safeActivity = escapeICalText(rawActivity, 120);
+        const typeLabel = slot.type ? `[${escapeICalText(slot.type, 30)}] ` : "";
+        const summary = `${name}: ${typeLabel}${safeActivity}`;
+        const description = `Planova Kidz Activity\\nActivity: ${safeActivity}\\nDuration: ${escapeICalText(slot.duration || '30m', 30)}\\nStart Time: ${escapeICalText(timeStr, 30)}\\nAssigned to: ${name}`;
 
         lines.push("BEGIN:VEVENT");
         lines.push(`UID:${uid}`);
@@ -248,10 +405,9 @@ export class CalendarService {
         lines.push(`DESCRIPTION:${description}`);
         lines.push("STATUS:CONFIRMED");
 
-        // Native Alert on Lock Screen when activity starts
         lines.push("BEGIN:VALARM");
         lines.push("ACTION:DISPLAY");
-        lines.push(`DESCRIPTION:${name} is starting: ${activityName}! ⏰`);
+        lines.push(`DESCRIPTION:${name} is starting: ${safeActivity}!`);
         lines.push("TRIGGER:-PT0M");
         lines.push("END:VALARM");
 
@@ -267,7 +423,6 @@ export class CalendarService {
     const icsContent = this.generateClientICS(plan, kidName);
     const filename = `${(kidName || 'planova').toLowerCase().replace(/[^a-z0-9]/g, '-')}-schedule.ics`;
 
-    // 1. Try native Web Share API with File (Supported on iOS 15+, Safari, Capacitor, Android)
     if (typeof navigator !== 'undefined' && navigator.share && typeof File !== 'undefined') {
       try {
         const file = new File([icsContent], filename, { type: 'text/calendar' });
@@ -275,7 +430,7 @@ export class CalendarService {
           await navigator.share({
             files: [file],
             title: `${kidName || 'Child'}'s Weekly Schedule`,
-            text: `Open this file to add ${kidName || 'your child'}'s 7-day schedule to Apple Calendar or Google Calendar! 📅`
+            text: `Open this file to add ${kidName || 'your child'}'s 7-day schedule to Apple Calendar!`
           });
           return true;
         }
@@ -284,7 +439,6 @@ export class CalendarService {
       }
     }
 
-    // 2. Fallback to direct open/download
     this.downloadOrOpenClientICS(plan, kidName);
     return true;
   }
@@ -293,11 +447,10 @@ export class CalendarService {
     const icsContent = this.generateClientICS(plan, kidName);
     const filename = `${(kidName || 'planova').toLowerCase().replace(/[^a-z0-9]/g, '-')}-schedule.ics`;
 
-    const isIOS = typeof navigator !== 'undefined' && (/iPad|iPhone|iPod/.test(navigator.userAgent) || 
+    const isIOS = typeof navigator !== 'undefined' && (/iPad|iPhone|iPod/.test(navigator.userAgent) ||
       (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
 
     if (isIOS) {
-      // In iOS Safari/WebView, data URI directly opens the native Apple Calendar "Add All Events" sheet
       const dataUri = 'data:text/calendar;charset=utf-8,' + encodeURIComponent(icsContent);
       window.location.href = dataUri;
       return;
@@ -314,21 +467,14 @@ export class CalendarService {
     setTimeout(() => URL.revokeObjectURL(url), 2000);
   }
 
-  public static openGoogleCalendarImport(plan: WeeklyPlan | null, kidName: string) {
-    // 1. Trigger the download of the .ics file
-    this.downloadOrOpenClientICS(plan, kidName);
-
-    // 2. Open Google Calendar's official import page in a new tab
-    const importUrl = 'https://calendar.google.com/calendar/u/0/r/settings/export';
-    window.open(importUrl, '_blank', 'noopener,noreferrer');
-  }
-
   public static async shareLink(kidName: string): Promise<boolean> {
     const urls = this.getCalendarUrls();
+    if (!urls.parentPageUrl) return false;
+
     const name = kidName || 'your child';
     const shareData = {
       title: `${name}'s Live Schedule - Planova Kidz`,
-      text: `Subscribe to ${name}'s weekly activities and start notifications on your phone without installing an app!`,
+      text: `Subscribe once to ${name}'s weekly schedule so Apple Calendar updates automatically!`,
       url: urls.parentPageUrl
     };
 
@@ -336,7 +482,7 @@ export class CalendarService {
       try {
         await navigator.share(shareData);
         return true;
-      } catch (err) {
+      } catch {
         // User cancelled or share error, fallback to clipboard
       }
     }
@@ -344,9 +490,8 @@ export class CalendarService {
     try {
       await navigator.clipboard.writeText(urls.parentPageUrl);
       return true;
-    } catch (e) {
+    } catch {
       return false;
     }
   }
 }
-

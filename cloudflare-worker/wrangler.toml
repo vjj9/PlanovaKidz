@@ -1,0 +1,9 @@
+name = "planova-kidz-calendar"
+main = "src/index.ts"
+compatibility_date = "2025-11-01"
+
+# Free Cloudflare KV namespace for storing synced 7-day family schedules.
+# Run `npm run create-kv` inside `cloudflare-worker/` and paste the generated `id` below.
+[[kv_namespaces]]
+binding = "CALENDARS"
+id = "f6b1fe924ffa469994fb2e1329f920b3"
