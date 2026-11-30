@@ -15,6 +15,16 @@ workflows:
           set -e
           npm install
           npm list @capacitor/local-notifications || (echo "❌ Package missing, retrying..." && npm install @capacitor/local-notifications)
+          # Ensure Capacitor >= 8.5.0 (required for iOS 27 UIScene lifecycle) even if package-lock.json pins an older 8.x version
+          CAP_CLI_VER=$(node -p "require('./node_modules/@capacitor/cli/package.json').version")
+          CAP_IOS_VER=$(node -p "require('./node_modules/@capacitor/ios/package.json').version")
+          echo "Installed Capacitor versions: cli=$CAP_CLI_VER, ios=$CAP_IOS_VER"
+          if node -e "const ok=v=>{const [a,b]=v.split('.').map(Number);return a>8||(a===8&&b>=5);}; process.exit(ok('$CAP_CLI_VER')&&ok('$CAP_IOS_VER')?0:1)"; then
+            echo "✅ Capacitor version supports iOS 27 UIScene lifecycle"
+          else
+            echo "⬆️ Upgrading Capacitor to 8.6.3 for iOS 27 UIScene lifecycle support..."
+            npm install --no-save @capacitor/core@8.6.3 @capacitor/cli@8.6.3 @capacitor/ios@8.6.3 @capacitor/local-notifications@8.3.1
+          fi
       - name: Set up code signing
         script: |
           set -e
