@@ -13,6 +13,7 @@ export interface KVNamespace {
 
 export interface Env {
   CALENDARS: KVNamespace;
+  GEMINI_API_KEY?: string;
 }
 
 interface PlanSlot {
@@ -51,6 +52,67 @@ const FEED_ID_REGEX = /^[a-zA-Z0-9_-]{6,64}$/;
 const IANA_TZ_REGEX = /^[A-Za-z0-9_\/+-]{1,64}$/;
 const MAX_BODY_BYTES = 100_000; // 100 KB limit for schedule sync payloads
 const KV_TTL_SECONDS = 60 * 60 * 24 * 180; // 180 days (refreshed on every sync)
+const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
+
+const STORY_THEMES = [
+  "a magical clock that can pause time",
+  "a friendly dragon who loves baking cookies",
+  "a pair of sneakers that can jump to the moon",
+  "a tree that grows different kinds of candy",
+  "a cat that can talk to birds",
+  "a secret door under the bed that leads to a toy kingdom",
+  "a cloud that rains lemonade",
+  "a squirrel who is a world-class detective",
+  "a robot that wants to learn how to dance",
+  "a bicycle that can fly through the stars",
+];
+
+async function callGeminiRestWithRetry(
+  apiKey: string,
+  model: string,
+  body: Record<string, unknown>,
+  maxRetries = 2
+): Promise<any> {
+  const endpoint = `${GEMINI_API_BASE}/${encodeURIComponent(model)}:generateContent`;
+  let attempt = 0;
+
+  while (true) {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey,
+      },
+      body: JSON.stringify(body),
+    });
+
+    const data: any = await res.json().catch(() => ({}));
+    if (res.ok) {
+      return data;
+    }
+
+    const errMsg = String(data?.error?.message || `Gemini API error (${res.status})`);
+    const isRetryable =
+      res.status === 429 ||
+      res.status === 500 ||
+      res.status === 503 ||
+      errMsg.includes("503") ||
+      errMsg.includes("overloaded") ||
+      errMsg.includes("DEADLINE_EXCEEDED") ||
+      errMsg.includes("UNAVAILABLE");
+
+    if (isRetryable && attempt < maxRetries) {
+      attempt++;
+      const delay = 1500 * Math.pow(2, attempt - 1);
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      continue;
+    }
+
+    const err: any = new Error(errMsg);
+    err.status = res.status;
+    throw err;
+  }
+}
 
 function corsHeaders(request: Request): Record<string, string> {
   const origin = request.headers.get("Origin");
@@ -471,9 +533,225 @@ export default {
       (pathname === "/" || pathname === "/api/health")
     ) {
       return jsonResponse(
-        { status: "ok", service: "planova-kidz-calendar", kvBound: Boolean(env.CALENDARS) },
+        {
+          status: "ok",
+          service: "planova-kidz-calendar",
+          kvBound: Boolean(env.CALENDARS),
+          geminiConfigured: Boolean(env.GEMINI_API_KEY),
+        },
         request
       );
+    }
+
+    // 1b. Gemini API Status
+    if (request.method === "GET" && pathname === "/api/gemini/status") {
+      return jsonResponse({ configured: Boolean(env.GEMINI_API_KEY) }, request);
+    }
+
+    // 1c. Generate Weekly Plan (Server-Side Gemini)
+    if (request.method === "POST" && pathname === "/api/gemini/plan") {
+      if (!env.GEMINI_API_KEY) {
+        return jsonResponse(
+          { error: "Gemini API key is not configured on the Cloudflare Worker. Run: npx wrangler secret put GEMINI_API_KEY" },
+          request,
+          500
+        );
+      }
+
+      const rawText = await request.text();
+      if (rawText.length > MAX_BODY_BYTES) {
+        return jsonResponse({ error: "Payload too large" }, request, 413);
+      }
+
+      let body: any;
+      try {
+        body = JSON.parse(rawText);
+      } catch {
+        return jsonResponse({ error: "Invalid JSON body" }, request, 400);
+      }
+
+      const prompt = typeof body?.prompt === "string" ? body.prompt.trim() : "";
+      if (!prompt) {
+        return jsonResponse({ error: "Prompt is required." }, request, 400);
+      }
+      if (prompt.length > 40000) {
+        return jsonResponse({ error: "Prompt is too large." }, request, 413);
+      }
+
+      try {
+        const data = await callGeminiRestWithRetry(env.GEMINI_API_KEY, "gemini-3.1-flash-lite", {
+          contents: [{ role: "user", parts: [{ text: prompt }] }],
+          generationConfig: {
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: "OBJECT",
+              required: ["days", "tips"],
+              properties: {
+                days: {
+                  type: "ARRAY",
+                  items: {
+                    type: "OBJECT",
+                    required: ["day", "slots"],
+                    properties: {
+                      day: { type: "STRING" },
+                      slots: {
+                        type: "ARRAY",
+                        items: {
+                          type: "OBJECT",
+                          required: ["activity", "duration", "type", "isFlexible"],
+                          properties: {
+                            time: { type: "STRING" },
+                            activity: { type: "STRING" },
+                            duration: { type: "STRING" },
+                            type: { type: "STRING" },
+                            isFlexible: { type: "BOOLEAN" },
+                            reminder: { type: "BOOLEAN" },
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+                tips: {
+                  type: "ARRAY",
+                  items: { type: "STRING" },
+                },
+              },
+            },
+          },
+        });
+
+        const parts = data?.candidates?.[0]?.content?.parts || [];
+        const text = parts.map((p: any) => (typeof p?.text === "string" ? p.text : "")).join("").trim();
+        if (!text) {
+          return jsonResponse({ error: "Empty response from Gemini API." }, request, 502);
+        }
+
+        return jsonResponse({ text }, request);
+      } catch (error: any) {
+        const status = Number(error?.status) >= 400 && Number(error?.status) < 600 ? Number(error.status) : 500;
+        return jsonResponse(
+          { error: error?.message || "Failed to generate weekly plan." },
+          request,
+          status
+        );
+      }
+    }
+
+    // 1d. Generate Kids Story Text (Server-Side Gemini)
+    if (request.method === "POST" && pathname === "/api/gemini/story/text") {
+      if (!env.GEMINI_API_KEY) {
+        return jsonResponse(
+          { error: "Gemini API key is not configured on the Cloudflare Worker." },
+          request,
+          500
+        );
+      }
+
+      let body: any = {};
+      try {
+        const rawText = await request.text();
+        if (rawText) body = JSON.parse(rawText);
+      } catch {
+        return jsonResponse({ error: "Invalid JSON body" }, request, 400);
+      }
+
+      const requestedTheme = typeof body?.theme === "string" ? body.theme.trim().slice(0, 200) : "";
+      const theme = requestedTheme || STORY_THEMES[Math.floor(Math.random() * STORY_THEMES.length)];
+
+      try {
+        const data = await callGeminiRestWithRetry(env.GEMINI_API_KEY, "gemini-3.1-flash-lite", {
+          contents: [
+            {
+              role: "user",
+              parts: [{ text: `Tell a very short, exciting 3-sentence story for a child about ${theme}.` }],
+            },
+          ],
+        });
+
+        const parts = data?.candidates?.[0]?.content?.parts || [];
+        const text =
+          parts.map((p: any) => (typeof p?.text === "string" ? p.text : "")).join("").trim() ||
+          "Once upon a time, there was a magical adventure...";
+
+        return jsonResponse({ text }, request);
+      } catch (error: any) {
+        const status = Number(error?.status) >= 400 && Number(error?.status) < 600 ? Number(error.status) : 500;
+        return jsonResponse(
+          { error: error?.message || "Failed to generate story text." },
+          request,
+          status
+        );
+      }
+    }
+
+    // 1e. Generate Kids Story Audio (Server-Side Gemini TTS)
+    if (request.method === "POST" && pathname === "/api/gemini/story/audio") {
+      if (!env.GEMINI_API_KEY) {
+        return jsonResponse(
+          { error: "Gemini API key is not configured on the Cloudflare Worker." },
+          request,
+          500
+        );
+      }
+
+      let body: any;
+      try {
+        body = JSON.parse(await request.text());
+      } catch {
+        return jsonResponse({ error: "Invalid JSON body" }, request, 400);
+      }
+
+      const text = typeof body?.text === "string" ? body.text.trim() : "";
+      if (!text) {
+        return jsonResponse({ error: "Story text is required." }, request, 400);
+      }
+      if (text.length > 2000) {
+        return jsonResponse({ error: "Story text is too long." }, request, 413);
+      }
+
+      try {
+        const data = await callGeminiRestWithRetry(env.GEMINI_API_KEY, "gemini-3.8-flash-lite-tts", {
+          contents: [
+            {
+              role: "user",
+              parts: [
+                {
+                  text,
+                  speechMetadata: {
+                    style: "Excited, warm, playful kids storyteller",
+                  },
+                },
+              ],
+            },
+          ],
+          generationConfig: {
+            responseModalities: ["AUDIO"],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: "Kore" },
+              },
+            },
+          },
+        });
+
+        const audioPart = (data?.candidates?.[0]?.content?.parts || []).find((p: any) => p?.inlineData);
+        const base64Audio = audioPart?.inlineData?.data;
+        const mimeType = audioPart?.inlineData?.mimeType || "audio/wav";
+
+        if (!base64Audio) {
+          return jsonResponse({ error: "No audio data in Gemini response." }, request, 502);
+        }
+
+        return jsonResponse({ audio: base64Audio, mimeType }, request);
+      } catch (error: any) {
+        const status = Number(error?.status) >= 400 && Number(error?.status) < 600 ? Number(error.status) : 500;
+        return jsonResponse(
+          { error: error?.message || "Failed to generate story audio." },
+          request,
+          status
+        );
+      }
     }
 
     // 2. Sync Schedule from Kid's App

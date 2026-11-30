@@ -54,8 +54,30 @@ import {
   FreeTime
 } from './types';
 import { NotificationService } from './services/notificationService';
-import { CalendarService } from './services/calendarService';
+import { CalendarService, DEFAULT_CALENDAR_WORKER_URL } from './services/calendarService';
 import { LocalNotifications } from '@capacitor/local-notifications';
+import { Capacitor } from '@capacitor/core';
+
+const getGeminiApiUrl = (endpoint: string): string => {
+  const isNativeApp =
+    Capacitor.isNativePlatform() ||
+    (typeof window !== 'undefined' &&
+      (window.location.protocol === 'capacitor:' ||
+        window.location.protocol === 'ionic:' ||
+        window.location.protocol === 'file:'));
+
+  if (!isNativeApp) {
+    return endpoint;
+  }
+
+  const configuredBase =
+    ((import.meta as any).env?.VITE_GEMINI_API_URL as string | undefined)?.trim() ||
+    CalendarService.getCustomHost() ||
+    CalendarService.getEnvWorkerUrl() ||
+    DEFAULT_CALENDAR_WORKER_URL;
+
+  return `${configuredBase.replace(/\/+$/, '')}${endpoint}`;
+};
 
 const DAYS: DayOfWeek[] = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
@@ -406,7 +428,7 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false;
-    fetch('/api/gemini/status')
+    fetch(getGeminiApiUrl('/api/gemini/status'))
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
         if (!cancelled && data && data.configured === false) {
@@ -1284,7 +1306,7 @@ export default function App() {
 
       console.log("Planova Kidz: Requesting weekly plan from server...");
       const response = await callAiWithRetry(async () => {
-        const res = await fetch('/api/gemini/plan', {
+        const res = await fetch(getGeminiApiUrl('/api/gemini/plan'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ prompt }),
@@ -1754,7 +1776,7 @@ export default function App() {
       const randomTheme = themes[Math.floor(Math.random() * themes.length)];
 
       const textPayload = await callAiWithRetry(async () => {
-        const res = await fetch('/api/gemini/story/text', {
+        const res = await fetch(getGeminiApiUrl('/api/gemini/story/text'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ theme: randomTheme }),
@@ -1769,7 +1791,7 @@ export default function App() {
       setStoryText(text);
 
       const audioPayload = await callAiWithRetry(async () => {
-        const res = await fetch('/api/gemini/story/audio', {
+        const res = await fetch(getGeminiApiUrl('/api/gemini/story/audio'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ text }),
