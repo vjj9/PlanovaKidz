@@ -63,12 +63,13 @@ workflows:
       - name: Sync Capacitor
         script: |
           set -e
-          # Ensure the ios platform exists
-          if [ ! -d "ios" ]; then
-            echo "Adding iOS platform..."
-            npx cap add ios
+          # Ensure the ios platform exists and adopts the UIScene lifecycle required by Xcode 27 / iOS 27 SDK
+          if [ ! -d "ios" ] || [ ! -f "ios/App/App/SceneDelegate.swift" ] || ! grep -q "UIApplicationSceneManifest" "ios/App/App/Info.plist" 2>/dev/null; then
+            echo "Adding fresh iOS platform with UIScene lifecycle support (required for Xcode 27 / iOS 27 SDK)..."
+            rm -rf ios
+            npx cap add ios --packagemanager SPM
           else
-            echo "iOS platform already exists, syncing..."
+            echo "iOS platform already exists with UIScene lifecycle, syncing..."
           fi
 
           # Generate native assets (icons/splash) if the assets folder exists
@@ -81,6 +82,12 @@ workflows:
           fi
 
           npx cap sync ios
+
+          # Verify UIScene lifecycle is present (Xcode 27 crashes on launch without it)
+          if [ ! -f "ios/App/App/SceneDelegate.swift" ] || ! grep -q "UIApplicationSceneManifest" "ios/App/App/Info.plist" 2>/dev/null; then
+            echo "❌ ERROR: iOS project is missing UIScene lifecycle configuration (SceneDelegate.swift / UIApplicationSceneManifest)!"
+            exit 1
+          fi
           
           # Verify the project exists
           if [ ! -d "ios/App/App.xcodeproj" ]; then

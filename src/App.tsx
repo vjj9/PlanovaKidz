@@ -42,7 +42,6 @@ import {
   Radio
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { GoogleGenAI, Type, ThinkingLevel, Modality } from "@google/genai";
 import { 
   FixedClass, 
   UserSettings, 
@@ -287,8 +286,12 @@ export default function App() {
   });
   const [plan, setPlan] = useState<WeeklyPlan | null>(null);
   const [planSettings, setPlanSettings] = useState<UserSettings | null>(() => {
-    const saved = localStorage.getItem('kids_plan_settings');
-    return saved ? JSON.parse(saved) : null;
+    try {
+      const saved = localStorage.getItem('kids_plan_settings');
+      return saved ? JSON.parse(saved) : null;
+    } catch {
+      return null;
+    }
   });
   const [planActivitiesHash, setPlanActivitiesHash] = useState<string>(() => {
     return localStorage.getItem('kids_plan_activities_hash') || '';
@@ -402,10 +405,21 @@ export default function App() {
   const audioSourceRef = useRef<AudioBufferSourceNode | null>(null);
 
   useEffect(() => {
-    if (!process.env.GEMINI_API_KEY) {
-      logAppError("Gemini API Key is missing!");
-      setApiKeyMissing(true);
-    }
+    let cancelled = false;
+    fetch('/api/gemini/status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data && data.configured === false) {
+          logAppError("Gemini API Key is not configured on the server.");
+          setApiKeyMissing(true);
+        }
+      })
+      .catch(() => {
+        // Ignore transient status check errors during initial boot
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
@@ -526,20 +540,20 @@ export default function App() {
   // Load data from localStorage on mount
   useEffect(() => {
     const initNotifications = async () => {
-      const status = await NotificationService.checkPermissions();
-      setNotificationStatus(status);
-      
-      if (status === 'granted') {
-        await NotificationService.registerActionTypes();
+      try {
+        const status = await NotificationService.checkPermissions();
+        setNotificationStatus(status);
         
-        // Listen for notification actions
-        LocalNotifications.addListener('localNotificationActionPerformed', (notification) => {
-          console.log('Notification action performed:', notification);
-          if (notification.actionId === 'done') {
-            // Handle "Done!" action
-            alert('Great job finishing that activity!');
-          }
-        });
+        if (status === 'granted') {
+          await NotificationService.registerActionTypes();
+          
+          // Listen for notification actions
+          await LocalNotifications.addListener('localNotificationActionPerformed', (notification) => {
+            console.log('Notification action performed:', notification);
+          });
+        }
+      } catch (e) {
+        console.warn('Planova Kidz: Notification init skipped', e);
       }
     };
     initNotifications();
@@ -551,94 +565,97 @@ export default function App() {
     const savedSettings = localStorage.getItem('kids_settings');
     const savedPlan = localStorage.getItem('kids_plan');
 
-    if (savedClasses) {
-      const parsed = JSON.parse(savedClasses);
-      const normalized = parsed.map((c: any) => ({
-        ...c,
-        days: c.days || (c.day ? [c.day] : []),
-        day: undefined
-      }));
-      // Cleanup duplicates from saved data (merge overlapping days for same class/time)
-      const mergedClasses = normalized.reduce((acc: any[], current: any) => {
-        const currentName = current.name.trim().toLowerCase();
-        const currentTime = current.startTime;
-        
-        const existing = acc.find(item => 
-          item.name.trim().toLowerCase() === currentName && 
-          item.startTime === currentTime
-        );
-        
-        if (existing) {
-          const allDays = Array.from(new Set([...existing.days, ...current.days]));
-          existing.days = allDays;
-          // Keep the reminder if either has it
-          existing.reminder = existing.reminder || current.reminder;
-          return acc;
-        }
-        return acc.concat([{...current}]);
-      }, []);
-      setFixedClasses(mergedClasses);
-    }
-    if (savedPractice) setPracticeGoals(JSON.parse(savedPractice));
-    if (savedChores) setChores(JSON.parse(savedChores));
-    if (savedFreeTimes) {
-      const parsed = JSON.parse(savedFreeTimes);
-      // Cleanup duplicates
-      const uniqueFreeTimes = parsed.reduce((acc: any[], current: any) => {
-        const isDuplicate = acc.find(item => 
-          item.name === current.name && 
-          item.startTime === current.startTime && 
-          JSON.stringify([...item.days].sort()) === JSON.stringify([...current.days].sort())
-        );
-        if (!isDuplicate) return acc.concat([current]);
-        return acc;
-      }, []);
-      setFreeTimes(uniqueFreeTimes);
-    }
-    if (savedSettings) {
-      const parsed = JSON.parse(savedSettings);
-      
-      setSettings({
-        ...parsed,
-        schoolDayStartTime: parsed.schoolDayStartTime || parsed.weekdayStartTime || '16:00',
-        weekendAvailableHours: parsed.weekendAvailableHours || 4,
-        schoolDays: parsed.schoolDays || ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'],
-        bedtime: parsed.bedtime || '20:30',
-        sundaySetupReminder: parsed.sundaySetupReminder !== undefined ? parsed.sundaySetupReminder : true,
-        sundaySetupReminderTime: parsed.sundaySetupReminderTime || '18:00',
-        schoolMode: parsed.schoolMode !== undefined 
-          ? parsed.schoolMode 
-          : (parsed.summerMode !== undefined ? !parsed.summerMode : true),
-        breakAvailableHours: parsed.breakAvailableHours !== undefined 
-          ? parsed.breakAvailableHours 
-          : (parsed.summerAvailableHours !== undefined ? parsed.summerAvailableHours : 6),
-      });
-    }
-    if (savedPlan) {
-      const parsedPlan = JSON.parse(savedPlan);
-      // Clean up any hallucinated tasks from stored plan
-      const savedSettingsLocal = localStorage.getItem('kids_settings');
-      const savedClassesLocal = localStorage.getItem('kids_fixed_classes');
-      const savedPracticeLocal = localStorage.getItem('kids_practice_goals');
-      const savedChoresLocal = localStorage.getItem('kids_chores');
-      const savedFreeTimesLocal = localStorage.getItem('kids_free_times');
-
-      if (parsedPlan.days) {
-        const allowed = new Set(["free time ✨"]);
-        if (savedClassesLocal) JSON.parse(savedClassesLocal).forEach((c: any) => allowed.add(c.name.toLowerCase()));
-        if (savedPracticeLocal) JSON.parse(savedPracticeLocal).forEach((p: any) => allowed.add(p.name.toLowerCase()));
-        if (savedChoresLocal) JSON.parse(savedChoresLocal).forEach((c: any) => allowed.add(c.name.toLowerCase()));
-        if (savedFreeTimesLocal) JSON.parse(savedFreeTimesLocal).forEach((f: any) => allowed.add(f.name.toLowerCase()));
-
-        parsedPlan.days = parsedPlan.days.map((day: any) => ({
-          ...day,
-          slots: day.slots.filter((slot: any) => {
-            const name = slot.activity.toLowerCase();
-            return allowed.has(name) || name.includes("free time");
-          })
+    try {
+      if (savedClasses) {
+        const parsed = JSON.parse(savedClasses);
+        const normalized = parsed.map((c: any) => ({
+          ...c,
+          days: c.days || (c.day ? [c.day] : []),
+          day: undefined
         }));
+        // Cleanup duplicates from saved data (merge overlapping days for same class/time)
+        const mergedClasses = normalized.reduce((acc: any[], current: any) => {
+          const currentName = current.name.trim().toLowerCase();
+          const currentTime = current.startTime;
+          
+          const existing = acc.find(item => 
+            item.name.trim().toLowerCase() === currentName && 
+            item.startTime === currentTime
+          );
+          
+          if (existing) {
+            const allDays = Array.from(new Set([...existing.days, ...current.days]));
+            existing.days = allDays;
+            // Keep the reminder if either has it
+            existing.reminder = existing.reminder || current.reminder;
+            return acc;
+          }
+          return acc.concat([{...current}]);
+        }, []);
+        setFixedClasses(mergedClasses);
       }
-      setPlan(parsedPlan);
+      if (savedPractice) setPracticeGoals(JSON.parse(savedPractice));
+      if (savedChores) setChores(JSON.parse(savedChores));
+      if (savedFreeTimes) {
+        const parsed = JSON.parse(savedFreeTimes);
+        // Cleanup duplicates
+        const uniqueFreeTimes = parsed.reduce((acc: any[], current: any) => {
+          const isDuplicate = acc.find(item => 
+            item.name === current.name && 
+            item.startTime === current.startTime && 
+            JSON.stringify([...item.days].sort()) === JSON.stringify([...current.days].sort())
+          );
+          if (!isDuplicate) return acc.concat([current]);
+          return acc;
+        }, []);
+        setFreeTimes(uniqueFreeTimes);
+      }
+      if (savedSettings) {
+        const parsed = JSON.parse(savedSettings);
+        
+        setSettings({
+          ...parsed,
+          schoolDayStartTime: parsed.schoolDayStartTime || parsed.weekdayStartTime || '16:00',
+          weekendAvailableHours: parsed.weekendAvailableHours || 4,
+          schoolDays: parsed.schoolDays || ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'],
+          bedtime: parsed.bedtime || '20:30',
+          sundaySetupReminder: parsed.sundaySetupReminder !== undefined ? parsed.sundaySetupReminder : true,
+          sundaySetupReminderTime: parsed.sundaySetupReminderTime || '18:00',
+          schoolMode: parsed.schoolMode !== undefined 
+            ? parsed.schoolMode 
+            : (parsed.summerMode !== undefined ? !parsed.summerMode : true),
+          breakAvailableHours: parsed.breakAvailableHours !== undefined 
+            ? parsed.breakAvailableHours 
+            : (parsed.summerAvailableHours !== undefined ? parsed.summerAvailableHours : 6),
+        });
+      }
+      if (savedPlan) {
+        const parsedPlan = JSON.parse(savedPlan);
+        // Clean up any hallucinated tasks from stored plan
+        const savedClassesLocal = localStorage.getItem('kids_fixed_classes');
+        const savedPracticeLocal = localStorage.getItem('kids_practice_goals');
+        const savedChoresLocal = localStorage.getItem('kids_chores');
+        const savedFreeTimesLocal = localStorage.getItem('kids_free_times');
+
+        if (parsedPlan.days) {
+          const allowed = new Set(["free time ✨"]);
+          if (savedClassesLocal) JSON.parse(savedClassesLocal).forEach((c: any) => allowed.add(c.name.toLowerCase()));
+          if (savedPracticeLocal) JSON.parse(savedPracticeLocal).forEach((p: any) => allowed.add(p.name.toLowerCase()));
+          if (savedChoresLocal) JSON.parse(savedChoresLocal).forEach((c: any) => allowed.add(c.name.toLowerCase()));
+          if (savedFreeTimesLocal) JSON.parse(savedFreeTimesLocal).forEach((f: any) => allowed.add(f.name.toLowerCase()));
+
+          parsedPlan.days = parsedPlan.days.map((day: any) => ({
+            ...day,
+            slots: day.slots.filter((slot: any) => {
+              const name = slot.activity.toLowerCase();
+              return allowed.has(name) || name.includes("free time");
+            })
+          }));
+        }
+        setPlan(parsedPlan);
+      }
+    } catch (e) {
+      console.warn('Planova Kidz: Failed to parse saved data on startup', e);
     }
 
     const consent = localStorage.getItem('ai_consent_accepted');
@@ -1180,18 +1197,6 @@ export default function App() {
     setIsGenerating(true);
     setActiveTab('plan');
     try {
-      const apiKey = process.env.GEMINI_API_KEY;
-      if (!apiKey) {
-        console.error("Planova Kidz: Gemini API Key is missing!");
-        throw new Error("Gemini API Key is missing. Please ensure it is set in the Secrets panel.");
-      }
-
-      const ai = new GoogleGenAI({ apiKey });
-      
-      if (!process.env.GEMINI_API_KEY) {
-        logAppError("Gemini API Key is missing for story generation!");
-        return;
-      }
 
       const isSchoolMode = settings.schoolMode !== false;
       const breakLimitHours = settings.breakAvailableHours ?? 6;
@@ -1277,51 +1282,21 @@ export default function App() {
         }
       `;
 
-      console.log("Planova Kidz: Calling Gemini API...");
-      const response = await callAiWithRetry(() => ai.models.generateContent({
-        model: "gemini-3.1-flash-lite-preview",
-        contents: prompt,
-        config: {
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            required: ["days", "tips"],
-            properties: {
-              days: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  required: ["day", "slots"],
-                  properties: {
-                    day: { type: Type.STRING },
-                    slots: {
-                      type: Type.ARRAY,
-                      items: {
-                        type: Type.OBJECT,
-                        required: ["activity", "duration", "type", "isFlexible"],
-                        properties: {
-                          time: { type: Type.STRING },
-                          activity: { type: Type.STRING },
-                          duration: { type: Type.STRING },
-                          type: { type: Type.STRING },
-                          isFlexible: { type: Type.BOOLEAN },
-                          reminder: { type: Type.BOOLEAN }
-                        }
-                      }
-                    }
-                  }
-                }
-              },
-              tips: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING }
-              }
-            }
-          }
+      console.log("Planova Kidz: Requesting weekly plan from server...");
+      const response = await callAiWithRetry(async () => {
+        const res = await fetch('/api/gemini/plan', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prompt }),
+        });
+        const payload = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(payload?.error || `Server error (${res.status}) while generating plan.`);
         }
-      }));
+        return payload;
+      });
 
-      if (!response.text) {
+      if (!response?.text) {
         throw new Error("Empty response from Gemini API.");
       }
 
@@ -1685,7 +1660,7 @@ export default function App() {
     setIsStoryPlaying(false);
   };
 
-  const playPCM = (base64Data: string) => {
+  const playPCM = async (base64Data: string) => {
     stopStory();
 
     try {
@@ -1695,41 +1670,52 @@ export default function App() {
       for (let i = 0; i < binaryString.length; i++) {
         bytes[i] = binaryString.charCodeAt(i);
       }
-      
-      const int16Data = new Int16Array(bytes.buffer);
-      const float32Data = new Float32Array(int16Data.length);
-      
-      for (let i = 0; i < int16Data.length; i++) {
-        float32Data[i] = int16Data[i] / 32768;
-      }
-      
+
       if (!audioCtxRef.current) {
         audioCtxRef.current = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 24000 });
       }
-      
+
       const audioCtx = audioCtxRef.current;
       if (audioCtx.state === 'suspended') {
-        audioCtx.resume();
+        await audioCtx.resume();
       }
-      
-      const buffer = audioCtx.createBuffer(1, float32Data.length, 24000);
-      buffer.getChannelData(0).set(float32Data);
-      
+
+      const isWavHeader =
+        bytes.length >= 12 &&
+        bytes[0] === 0x52 && // R
+        bytes[1] === 0x49 && // I
+        bytes[2] === 0x46 && // F
+        bytes[3] === 0x46;   // F
+
+      let buffer: AudioBuffer;
+      if (isWavHeader) {
+        const arrayBufferCopy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+        buffer = await audioCtx.decodeAudioData(arrayBufferCopy);
+      } else {
+        const int16Data = new Int16Array(bytes.buffer);
+        const float32Data = new Float32Array(int16Data.length);
+        for (let i = 0; i < int16Data.length; i++) {
+          float32Data[i] = int16Data[i] / 32768;
+        }
+        buffer = audioCtx.createBuffer(1, float32Data.length, 24000);
+        buffer.getChannelData(0).set(float32Data);
+      }
+
       const source = audioCtx.createBufferSource();
       source.buffer = buffer;
       source.playbackRate.value = 0.95; // Slower, more natural and gentle storytelling pace for kids
       source.connect(audioCtx.destination);
-      
+
       audioSourceRef.current = source;
-      
+
       source.onended = () => {
         setIsStoryPlaying(false);
         audioSourceRef.current = null;
       };
-      
+
       source.start();
     } catch (err) {
-      logAppError("Error playing PCM audio", err);
+      logAppError("Error playing story audio", err);
       setIsStoryPlaying(false);
       // No alert here, silent failure for audio is better for kids flow
     }
@@ -1753,14 +1739,6 @@ export default function App() {
     setStoryAudio(null);
     
     try {
-      const apiKey = process.env.GEMINI_API_KEY;
-      if (!apiKey) {
-        logAppError("Gemini API Key is missing for story generation!");
-        return;
-      }
-
-      const ai = new GoogleGenAI({ apiKey });
-      
       const themes = [
         "a magical clock that can pause time",
         "a friendly dragon who loves baking cookies",
@@ -1775,28 +1753,35 @@ export default function App() {
       ];
       const randomTheme = themes[Math.floor(Math.random() * themes.length)];
 
-      const textResponse = await callAiWithRetry(() => ai.models.generateContent({
-        model: "gemini-3.1-flash-lite-preview",
-        contents: `Tell a very short, exciting 3-sentence story for a child about ${randomTheme}.`,
-      }));
-      const text = textResponse.text || "Once upon a time, there was a magical adventure...";
+      const textPayload = await callAiWithRetry(async () => {
+        const res = await fetch('/api/gemini/story/text', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ theme: randomTheme }),
+        });
+        const payload = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(payload?.error || `Server error (${res.status}) while generating story.`);
+        }
+        return payload;
+      });
+      const text = textPayload?.text || "Once upon a time, there was a magical adventure...";
       setStoryText(text);
 
-      const response = await callAiWithRetry(() => ai.models.generateContent({
-        model: "gemini-3.1-flash-tts-preview",
-        contents: [{ parts: [{ text: `Read this excitedly: ${text}` }] }],
-        config: {
-          responseModalities: [Modality.AUDIO],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: 'Kore' },
-            },
-          },
-        },
-      }));
+      const audioPayload = await callAiWithRetry(async () => {
+        const res = await fetch('/api/gemini/story/audio', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text }),
+        });
+        const payload = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(payload?.error || `Server error (${res.status}) while generating story audio.`);
+        }
+        return payload;
+      });
 
-      const audioPart = response.candidates?.[0]?.content?.parts?.find(p => p.inlineData);
-      const base64Audio = audioPart?.inlineData?.data;
+      const base64Audio = audioPayload?.audio;
       
       if (base64Audio) {
         setStoryAudio(base64Audio);
@@ -3923,7 +3908,7 @@ export default function App() {
         <div className="w-full max-w-xs space-y-6">
           <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
             <h3 className="font-black text-2xl bg-gradient-to-r from-indigo-600 to-emerald-600 bg-clip-text text-transparent">{userName || 'Planova Kidz'}</h3>
-            <p className="text-slate-400 font-bold tracking-widest text-xs uppercase mt-1">v1.2.0 • ACTIVE SESSION</p>
+            <p className="text-slate-400 font-bold tracking-widest text-xs uppercase mt-1">v1.3.0 • ACTIVE SESSION</p>
           </motion.div>
 
           {/* AI Consent Toggle directly in Me Tab */}
